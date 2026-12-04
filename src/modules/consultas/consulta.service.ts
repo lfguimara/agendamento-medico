@@ -1,4 +1,4 @@
-import type { PrismaClient } from '../../generated/prisma/client';
+import { Prisma, type PrismaClient } from '../../generated/prisma/client';
 import { StatusConsulta } from '../../generated/prisma/enums';
 import { prisma } from '../../lib/prisma';
 import { AppError, ConflictError, NotFoundError } from '../../shared/errors/AppError';
@@ -9,6 +9,20 @@ export const ANTECEDENCIA_CANCELAMENTO_HORAS = 24;
 
 const MINUTO_MS = 60 * 1000;
 const HORA_MS = 60 * MINUTO_MS;
+
+const MENSAGEM_CONFLITO = 'Médico já possui consulta agendada nesse horário';
+
+// Código do PostgreSQL para violação de exclusion constraint
+// (consultas_sem_conflito_medico, criada na migration 20261204120000_consultas_sem_conflito)
+const PG_EXCLUSION_VIOLATION = '23P01';
+
+// Com o driver adapter (@prisma/adapter-pg), o Prisma não tem um código próprio para esse
+// erro: ele chega como PrismaClientKnownRequestError com o código original do Postgres no meta.
+export function ehConflitoDeHorario(erro: unknown): boolean {
+  if (!(erro instanceof Prisma.PrismaClientKnownRequestError)) return false;
+  const causa = (erro.meta?.driverAdapterError as { cause?: { originalCode?: string } } | undefined)?.cause;
+  return causa?.originalCode === PG_EXCLUSION_VIOLATION;
+}
 
 const incluirRelacoes = {
   paciente: { select: { id: true, nome: true } },
@@ -63,13 +77,20 @@ export class ConsultaService {
       },
     });
     if (conflito) {
-      throw new ConflictError('Médico já possui consulta agendada nesse horário');
+      throw new ConflictError(MENSAGEM_CONFLITO);
     }
 
-    return this.db.consulta.create({
-      data: { pacienteId, medicoId, dataHora },
-      include: incluirRelacoes,
-    });
+    // A verificação acima não impede duas requisições simultâneas para o mesmo horário.
+    // Quem garante é a exclusion constraint do banco: a segunda gravação falha e vira 409.
+    try {
+      return await this.db.consulta.create({
+        data: { pacienteId, medicoId, dataHora },
+        include: incluirRelacoes,
+      });
+    } catch (erro) {
+      if (ehConflitoDeHorario(erro)) throw new ConflictError(MENSAGEM_CONFLITO);
+      throw erro;
+    }
   }
 
   async cancelar(id: string) {

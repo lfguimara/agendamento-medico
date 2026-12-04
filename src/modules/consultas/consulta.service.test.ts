@@ -1,3 +1,4 @@
+import { Prisma } from '../../generated/prisma/client';
 import { StatusConsulta } from '../../generated/prisma/enums';
 import { AppError, ConflictError, NotFoundError } from '../../shared/errors/AppError';
 import { criarPrismaMock, type PrismaMock } from '../../tests/helpers/prismaMock';
@@ -5,6 +6,7 @@ import {
   ANTECEDENCIA_CANCELAMENTO_HORAS,
   ConsultaService,
   DURACAO_CONSULTA_MINUTOS,
+  ehConflitoDeHorario,
 } from './consulta.service';
 
 const MINUTO_MS = 60 * 1000;
@@ -187,6 +189,41 @@ describe('ConsultaService', () => {
         message: 'Médico já possui consulta agendada nesse horário',
       });
       expect(mock.consulta.create).not.toHaveBeenCalled();
+    });
+
+    // Regra 1 sob concorrência: a verificação passou, mas o banco recusou a gravação
+    describe('quando a exclusion constraint do banco recusa a gravação', () => {
+      const erroDoBanco = (originalCode: string) =>
+        new Prisma.PrismaClientKnownRequestError('erro do banco', {
+          code: 'P2039',
+          clientVersion: 'teste',
+          meta: { driverAdapterError: { cause: { originalCode } } },
+        });
+
+      it('converte a violação (23P01) em ConflictError (409)', async () => {
+        prepararCenarioValido();
+        mock.consulta.create.mockRejectedValue(erroDoBanco('23P01'));
+
+        await expect(service.agendar(dados)).rejects.toMatchObject({
+          statusCode: 409,
+          message: 'Médico já possui consulta agendada nesse horário',
+        });
+      });
+
+      it('repassa outros erros do banco sem alterar', async () => {
+        prepararCenarioValido();
+        const outroErro = erroDoBanco('23503');
+        mock.consulta.create.mockRejectedValue(outroErro);
+
+        await expect(service.agendar(dados)).rejects.toBe(outroErro);
+      });
+    });
+  });
+
+  describe('ehConflitoDeHorario', () => {
+    it('não reconhece erros que não vêm do Prisma', () => {
+      expect(ehConflitoDeHorario(new Error('23P01'))).toBe(false);
+      expect(ehConflitoDeHorario(null)).toBe(false);
     });
   });
 

@@ -107,6 +107,26 @@ erDiagram
 
 As constantes `DURACAO_CONSULTA_MINUTOS` e `ANTECEDENCIA_CANCELAMENTO_HORAS` ficam em `src/modules/consultas/consulta.service.ts`.
 
+### Conflito de horário garantido pelo banco
+
+A regra 1 é verificada em dois lugares:
+
+1. **No service**, antes de gravar, para responder com uma mensagem clara no caso comum.
+2. **No PostgreSQL**, por uma *exclusion constraint* (`consultas_sem_conflito_medico`). Ela impede que existam duas consultas `AGENDADA` do mesmo médico com intervalos `[início, início + 30 min)` sobrepostos.
+
+A verificação do service sozinha não bastaria: com várias requisições simultâneas para o mesmo horário, todas passam pela verificação antes de qualquer uma gravar. A constraint faz o banco recusar as gravações seguintes (erro `23P01`), e o service converte esse erro no mesmo `409 Conflict`. Há um teste de integração que dispara requisições simultâneas e confere que só uma consulta é criada.
+
+```sql
+ALTER TABLE "consultas" ADD CONSTRAINT "consultas_sem_conflito_medico"
+  EXCLUDE USING gist (
+    "medico_id" WITH =,
+    tsrange("data_hora", "data_hora" + interval '30 minutes') WITH &&
+  )
+  WHERE ("status" = 'AGENDADA');
+```
+
+A constraint usa a extensão `btree_gist` e fica só na migration, porque o Prisma não representa exclusion constraints no `schema.prisma`. Se `DURACAO_CONSULTA_MINUTOS` mudar, a migration precisa mudar junto.
+
 ## Como rodar
 
 ### Opção 1: tudo no Docker (recomendado)
@@ -473,4 +493,4 @@ As migrations não são desfeitas no rollback. Por isso, mudanças no banco prec
 
 ## Limitações conhecidas
 
-- A verificação de conflito de horário e a criação da consulta não acontecem numa transação. Em requisições simultâneas para o mesmo horário, duas consultas podem passar pela verificação. Uma evolução seria usar transação com isolamento `Serializable` ou uma exclusion constraint no PostgreSQL.
+- A duração da consulta (30 min) está em dois lugares: na constante `DURACAO_CONSULTA_MINUTOS` e na exclusion constraint do banco. Mudar uma exige mudar a outra, com uma nova migration.
