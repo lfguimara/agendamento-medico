@@ -2,6 +2,8 @@ import { Prisma, type PrismaClient } from '../../generated/prisma/client';
 import { StatusConsulta } from '../../generated/prisma/enums';
 import { prisma } from '../../lib/prisma';
 import { AppError, ConflictError, NotFoundError } from '../../shared/errors/AppError';
+import { partesLocais } from '../../shared/utils/fusoHorario';
+import { dentroDoExpediente } from '../agenda/agenda.regras';
 import type { AgendarConsultaDTO, ListarConsultasFiltros } from './consulta.schema';
 
 export const DURACAO_CONSULTA_MINUTOS = 30;
@@ -63,9 +65,29 @@ export class ConsultaService {
     if (!paciente) throw new NotFoundError('Paciente');
     if (!medico) throw new NotFoundError('Médico');
 
+    const duracaoMs = DURACAO_CONSULTA_MINUTOS * MINUTO_MS;
+    const fimConsulta = new Date(dataHora.getTime() + duracaoMs);
+
+    // Regra 8: a consulta inteira precisa caber numa faixa de atendimento do médico
+    // naquele dia da semana (horários no fuso da clínica)
+    const local = partesLocais(dataHora);
+    const faixas = await this.db.horarioAtendimento.findMany({
+      where: { medicoId, diaSemana: local.diaSemana },
+    });
+    if (!dentroDoExpediente(faixas, local.minutosDoDia, DURACAO_CONSULTA_MINUTOS)) {
+      throw new AppError('Horário fora do expediente do médico');
+    }
+
+    // Regra 9: não pode cair em um bloqueio da agenda (férias, congresso...)
+    const bloqueio = await this.db.bloqueioAgenda.findFirst({
+      where: { medicoId, inicio: { lt: fimConsulta }, fim: { gt: dataHora } },
+    });
+    if (bloqueio) {
+      throw new AppError('Médico indisponível nesse horário');
+    }
+
     // Regra 1: médico não pode ter duas consultas no mesmo horário.
     // Duas consultas conflitam se começam a menos de DURACAO_CONSULTA_MINUTOS uma da outra.
-    const duracaoMs = DURACAO_CONSULTA_MINUTOS * MINUTO_MS;
     const conflito = await this.db.consulta.findFirst({
       where: {
         medicoId,

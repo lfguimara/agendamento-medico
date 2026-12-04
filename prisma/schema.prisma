@@ -35,6 +35,8 @@ model Medico {
   crm           String     @unique
   especialidade String
   consultas     Consulta[]
+  horarios      HorarioAtendimento[]
+  bloqueios     BloqueioAgenda[]
   createdAt     DateTime   @default(now()) @map("created_at")
   updatedAt     DateTime   @updatedAt @map("updated_at")
 
@@ -54,4 +56,33 @@ model Consulta {
 
   @@index([medicoId, dataHora])
   @@map("consultas")
+}
+
+// Faixa de horário em que o médico atende, repetida toda semana.
+// inicio e fim são "HH:MM" no fuso da clínica (FUSO_HORARIO); fim pode ser "24:00".
+model HorarioAtendimento {
+  id        String   @id @default(uuid())
+  medicoId  String   @map("medico_id")
+  medico    Medico   @relation(fields: [medicoId], references: [id], onDelete: Cascade)
+  diaSemana Int      @map("dia_semana") // 0 = domingo ... 6 = sábado
+  inicio    String
+  fim       String
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([medicoId, diaSemana])
+  @@map("horarios_atendimento")
+}
+
+// Período em que o médico não atende (férias, congresso, feriado)
+model BloqueioAgenda {
+  id        String   @id @default(uuid())
+  medicoId  String   @map("medico_id")
+  medico    Medico   @relation(fields: [medicoId], references: [id], onDelete: Cascade)
+  inicio    DateTime
+  fim       DateTime
+  motivo    String?
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([medicoId, inicio])
+  @@map("bloqueios_agenda")
 }

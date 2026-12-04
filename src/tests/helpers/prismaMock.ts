@@ -8,6 +8,7 @@ function criarModeloMock() {
     findMany: jest.fn(),
     findUnique: jest.fn(),
     findFirst: jest.fn(),
+    count: jest.fn(),
     create: jest.fn(),
     update: jest.fn(),
     delete: jest.fn(),
@@ -19,6 +20,8 @@ export function criarPrismaMock() {
     paciente: criarModeloMock(),
     medico: criarModeloMock(),
     consulta: criarModeloMock(),
+    horarioAtendimento: criarModeloMock(),
+    bloqueioAgenda: criarModeloMock(),
   };
 
   // `mock` é usado nas asserções; `db` é o mesmo objeto com o tipo esperado pelos services

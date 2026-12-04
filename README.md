@@ -44,10 +44,12 @@ src/
 ├── shared/
 │   ├── errors/AppError.ts    # erros de negócio com status HTTP
 │   ├── middlewares/errorHandler.ts
-│   └── schemas/idParam.schema.ts
+│   ├── schemas/idParam.schema.ts
+│   └── utils/fusoHorario.ts  # conversão entre UTC e o horário local da clínica
 └── modules/
     ├── pacientes/            # schema (zod) → controller → service → Prisma
     ├── medicos/
+    ├── agenda/               # horários de atendimento, bloqueios e disponibilidade
     └── consultas/
 ```
 
@@ -73,6 +75,8 @@ flowchart LR
 erDiagram
     PACIENTE ||--o{ CONSULTA : agenda
     MEDICO ||--o{ CONSULTA : atende
+    MEDICO ||--o{ HORARIO_ATENDIMENTO : "atende em"
+    MEDICO ||--o{ BLOQUEIO_AGENDA : "indisponível em"
     PACIENTE {
         uuid id
         string nome
@@ -91,6 +95,18 @@ erDiagram
         datetime dataHora
         enum status "AGENDADA | CANCELADA | CONCLUIDA"
     }
+    HORARIO_ATENDIMENTO {
+        uuid id
+        int diaSemana "0 = domingo ... 6 = sábado"
+        string inicio "HH:MM local"
+        string fim "HH:MM local"
+    }
+    BLOQUEIO_AGENDA {
+        uuid id
+        datetime inicio
+        datetime fim
+        string motivo
+    }
 ```
 
 ## Regras de negócio
@@ -104,6 +120,10 @@ erDiagram
 | 5 | Só é possível concluir uma consulta cujo horário já passou | `400 Bad Request` |
 | 6 | CPF, e-mail e CRM são únicos | `409 Conflict` |
 | 7 | Paciente ou médico com consultas não pode ser excluído | `409 Conflict` |
+| 8 | A consulta inteira (30 min) precisa caber num **horário de atendimento** do médico naquele dia da semana | `400 Bad Request` |
+| 9 | A consulta não pode cair num **bloqueio** da agenda do médico | `400 Bad Request` |
+| 10 | Não é possível bloquear um período que tenha consultas agendadas | `409 Conflict` |
+| 11 | As faixas de atendimento de um mesmo dia não podem se sobrepor | `409 Conflict` |
 
 As constantes `DURACAO_CONSULTA_MINUTOS` e `ANTECEDENCIA_CANCELAMENTO_HORAS` ficam em `src/modules/consultas/consulta.service.ts`.
 
@@ -172,6 +192,7 @@ npm run dev                # http://localhost:3333 com reload automático
 | `PORT` | Porta HTTP da API (padrão `3333`) | `3333` |
 | `CORS_ORIGIN` | Origens liberadas no CORS, separadas por vírgula | `http://localhost:5173` |
 | `APP_VERSION` | Commit da imagem, exibido em `/health`. Definida no build pelo CD | `1df3a70...` |
+| `FUSO_HORARIO` | Fuso da clínica, usado nos horários de atendimento (padrão `America/Sao_Paulo`) | `America/Sao_Paulo` |
 
 O `.env` não é versionado. Use o `.env.example` como modelo.
 
@@ -225,6 +246,49 @@ POST /medicos
   "especialidade": "Cardiologia"
 }
 ```
+
+### Agenda do médico
+
+Os horários de atendimento se repetem toda semana e usam o **horário local da clínica** (`FUSO_HORARIO`). Bloqueios e consultas usam data/hora ISO 8601 com fuso, gravadas em UTC.
+
+| Método | Rota | Descrição | Sucesso |
+|---|---|---|---|
+| GET | `/medicos/:id/horarios` | Lista as faixas de atendimento (por dia e hora) | 200 |
+| POST | `/medicos/:id/horarios` | Cria uma faixa | 201 |
+| DELETE | `/medicos/:id/horarios/:horarioId` | Remove uma faixa | 204 |
+| GET | `/medicos/:id/bloqueios` | Lista os bloqueios | 200 |
+| POST | `/medicos/:id/bloqueios` | Bloqueia um período (férias, congresso...) | 201 |
+| DELETE | `/medicos/:id/bloqueios/:bloqueioId` | Remove um bloqueio | 204 |
+| GET | `/medicos/:id/disponibilidade?data=2026-12-10` | Horários livres numa data local | 200 |
+
+```json
+POST /medicos/:id/horarios
+{ "diaSemana": 1, "inicio": "08:00", "fim": "12:00" }
+```
+
+`diaSemana` vai de `0` (domingo) a `6` (sábado). `fim` aceita `"24:00"`. Um médico pode ter várias faixas no mesmo dia (ex.: manhã e tarde), desde que não se sobreponham.
+
+```json
+POST /medicos/:id/bloqueios
+{ "inicio": "2026-12-20T00:00:00-03:00", "fim": "2027-01-05T00:00:00-03:00", "motivo": "Férias" }
+```
+
+```json
+GET /medicos/:id/disponibilidade?data=2026-12-10
+{
+  "data": "2026-12-10",
+  "fusoHorario": "America/Sao_Paulo",
+  "duracaoMinutos": 30,
+  "horarios": [
+    { "hora": "08:00", "dataHora": "2026-12-10T11:00:00.000Z" },
+    { "hora": "09:00", "dataHora": "2026-12-10T12:00:00.000Z" }
+  ]
+}
+```
+
+A disponibilidade fatia as faixas daquele dia da semana em consultas de 30 min e tira os horários que já passaram, os ocupados por consultas agendadas e os que caem em bloqueios. O `dataHora` de cada horário pode ser enviado direto para `POST /consultas`.
+
+> Um médico sem horários de atendimento cadastrados não recebe consultas (regra 8). Cadastre os horários logo depois de cadastrar o médico.
 
 ### Consultas
 
@@ -300,7 +364,7 @@ await expect(service.cancelar(id)).rejects.toMatchObject({ statusCode: 400 });
 
 ### Integração
 
-Fazem requisições HTTP reais ao `app` com `supertest`, passando por rotas, validação (zod), services, `errorHandler` e PostgreSQL. Cobrem status HTTP, corpo das respostas e as 7 regras de negócio de ponta a ponta.
+Fazem requisições HTTP reais ao `app` com `supertest`, passando por rotas, validação (zod), services, `errorHandler` e PostgreSQL. Cobrem status HTTP, corpo das respostas e todas as regras de negócio de ponta a ponta, inclusive o agendamento concorrente.
 
 - **Banco separado**: por padrão usam `postgresql://app:app@localhost:5432/agendamento_test`, no mesmo Postgres do `docker compose`. Para usar outro banco, copie `.env.test.example` para `.env.test` e ajuste, ou defina a variável `TEST_DATABASE_URL` (tem prioridade, útil no CI).
 - **Migrations automáticas**: antes da suíte, o `globalSetup` roda `prisma migrate deploy`, que cria o banco `agendamento_test` se ele não existir.
@@ -318,7 +382,7 @@ src/
     │   ├── prismaMock.ts                # PrismaClient falso para os unitários
     │   └── db.ts                        # limpar banco, fábricas de paciente/médico/consulta, datas relativas
     ├── setup/                           # configuração do Jest para a integração
-    └── integration/                     # pacientes, médicos e consultas
+    └── integration/                     # pacientes, médicos, agenda e consultas
 ```
 
 ## Docker

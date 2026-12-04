@@ -6,8 +6,10 @@ import {
   MINUTO_MS,
   criarConsultaNoBanco,
   criarMedico,
+  criarMedicoComExpediente,
   criarPaciente,
   daquiAHoras,
+  emDias,
   idInexistente,
 } from '../helpers/db';
 
@@ -20,7 +22,7 @@ describe('Rotas /consultas', () => {
 
   beforeEach(async () => {
     paciente = await criarPaciente();
-    medico = await criarMedico();
+    medico = await criarMedicoComExpediente();
   });
 
   const agendar = (dataHora: Date, medicoId = medico.id, pacienteId = paciente.id) =>
@@ -28,7 +30,7 @@ describe('Rotas /consultas', () => {
 
   describe('POST /consultas', () => {
     it('agenda a consulta e retorna 201 com paciente e médico', async () => {
-      const dataHora = daquiAHoras(48);
+      const dataHora = emDias(2, '14:00');
 
       const res = await agendar(dataHora);
 
@@ -70,14 +72,14 @@ describe('Rotas /consultas', () => {
     });
 
     it('retorna 404 quando o paciente não existe', async () => {
-      const res = await agendar(daquiAHoras(48), medico.id, idInexistente());
+      const res = await agendar(emDias(2, '14:00'), medico.id, idInexistente());
 
       expect(res.status).toBe(404);
       expect(res.body).toEqual({ erro: 'Paciente não encontrado(a)' });
     });
 
     it('retorna 404 quando o médico não existe', async () => {
-      const res = await agendar(daquiAHoras(48), idInexistente());
+      const res = await agendar(emDias(2, '14:00'), idInexistente());
 
       expect(res.status).toBe(404);
       expect(res.body).toEqual({ erro: 'Médico não encontrado(a)' });
@@ -85,7 +87,7 @@ describe('Rotas /consultas', () => {
 
     // Regra 1
     describe('conflito de horário (consultas de 30 min)', () => {
-      const base = daquiAHoras(48);
+      const base = emDias(2, '14:00');
       const minutos = (m: number) => new Date(base.getTime() + m * MINUTO_MS);
 
       beforeEach(async () => {
@@ -106,7 +108,7 @@ describe('Rotas /consultas', () => {
       });
 
       it('permite o mesmo horário com outro médico', async () => {
-        const outroMedico = await criarMedico();
+        const outroMedico = await criarMedicoComExpediente();
 
         const res = await agendar(base, outroMedico.id);
 
@@ -129,7 +131,7 @@ describe('Rotas /consultas', () => {
       const SIMULTANEAS = 5;
 
       it('cria só uma consulta e responde 409 para as demais', async () => {
-        const dataHora = daquiAHoras(48);
+        const dataHora = emDias(2, '14:00');
 
         const respostas = await Promise.all(
           Array.from({ length: SIMULTANEAS }, () => agendar(dataHora)),
@@ -144,7 +146,7 @@ describe('Rotas /consultas', () => {
       });
 
       it('também barra horários sobrepostos (não só idênticos)', async () => {
-        const base = daquiAHoras(48);
+        const base = emDias(2, '14:00');
         const horarios = [0, 10, 20].map((m) => new Date(base.getTime() + m * MINUTO_MS));
 
         const respostas = await Promise.all(horarios.map((h) => agendar(h)));
@@ -156,7 +158,7 @@ describe('Rotas /consultas', () => {
 
     describe('exclusion constraint no banco', () => {
       it('recusa consultas AGENDADAS sobrepostas mesmo gravando direto no banco', async () => {
-        const base = daquiAHoras(48);
+        const base = emDias(2, '14:00');
         await criarConsultaNoBanco({ pacienteId: paciente.id, medicoId: medico.id, dataHora: base });
 
         await expect(
@@ -169,7 +171,7 @@ describe('Rotas /consultas', () => {
       });
 
       it('aceita sobreposição quando a outra consulta não está AGENDADA', async () => {
-        const base = daquiAHoras(48);
+        const base = emDias(2, '14:00');
         await criarConsultaNoBanco({
           pacienteId: paciente.id,
           medicoId: medico.id,
