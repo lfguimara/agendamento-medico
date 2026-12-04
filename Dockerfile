@@ -30,12 +30,18 @@ RUN npm ci --omit=dev --omit=optional --ignore-scripts && npm cache clean --forc
 
 COPY --from=build /app/dist ./dist
 
+# Commit da imagem, exposto em /health. Fica no fim para não invalidar o cache
+# das camadas anteriores a cada commit.
+ARG APP_VERSION
+ENV APP_VERSION=$APP_VERSION
+
 # Não roda como root dentro do container
 USER node
 
 EXPOSE 3333
 
+# Usa a porta da variável PORT: no Render ela é definida pela plataforma
 HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
-  CMD wget -qO- http://localhost:3333/health || exit 1
+  CMD wget -qO- http://localhost:${PORT:-3333}/health || exit 1
 
 CMD ["node", "dist/server.js"]
