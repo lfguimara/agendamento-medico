@@ -16,6 +16,7 @@ API REST para agendamento de consultas médicas, com cadastro de pacientes e mé
 - [Docker](#docker)
 - [Scripts](#scripts)
 - [CI/CD](#cicd)
+- [Deploy (Render + Neon)](#deploy-render--neon)
 - [Limitações conhecidas](#limitações-conhecidas)
 
 ## Stack
@@ -106,6 +107,26 @@ erDiagram
 
 As constantes `DURACAO_CONSULTA_MINUTOS` e `ANTECEDENCIA_CANCELAMENTO_HORAS` ficam em `src/modules/consultas/consulta.service.ts`.
 
+### Conflito de horário garantido pelo banco
+
+A regra 1 é verificada em dois lugares:
+
+1. **No service**, antes de gravar, para responder com uma mensagem clara no caso comum.
+2. **No PostgreSQL**, por uma *exclusion constraint* (`consultas_sem_conflito_medico`). Ela impede que existam duas consultas `AGENDADA` do mesmo médico com intervalos `[início, início + 30 min)` sobrepostos.
+
+A verificação do service sozinha não bastaria: com várias requisições simultâneas para o mesmo horário, todas passam pela verificação antes de qualquer uma gravar. A constraint faz o banco recusar as gravações seguintes (erro `23P01`), e o service converte esse erro no mesmo `409 Conflict`. Há um teste de integração que dispara requisições simultâneas e confere que só uma consulta é criada.
+
+```sql
+ALTER TABLE "consultas" ADD CONSTRAINT "consultas_sem_conflito_medico"
+  EXCLUDE USING gist (
+    "medico_id" WITH =,
+    tsrange("data_hora", "data_hora" + interval '30 minutes') WITH &&
+  )
+  WHERE ("status" = 'AGENDADA');
+```
+
+A constraint usa a extensão `btree_gist` e fica só na migration, porque o Prisma não representa exclusion constraints no `schema.prisma`. Se `DURACAO_CONSULTA_MINUTOS` mudar, a migration precisa mudar junto.
+
 ## Como rodar
 
 ### Opção 1: tudo no Docker (recomendado)
@@ -149,6 +170,8 @@ npm run dev                # http://localhost:3333 com reload automático
 |---|---|---|
 | `DATABASE_URL` | Conexão com o PostgreSQL | `postgresql://app:app@localhost:5432/agendamento?schema=public` |
 | `PORT` | Porta HTTP da API (padrão `3333`) | `3333` |
+| `CORS_ORIGIN` | Origens liberadas no CORS, separadas por vírgula | `http://localhost:5173` |
+| `APP_VERSION` | Commit da imagem, exibido em `/health`. Definida no build pelo CD | `1df3a70...` |
 
 O `.env` não é versionado. Use o `.env.example` como modelo.
 
@@ -160,7 +183,7 @@ Base URL: `http://localhost:3333`. Todas as requisições e respostas usam JSON.
 
 | Método | Rota | Descrição |
 |---|---|---|
-| GET | `/health` | Verifica se a API está no ar |
+| GET | `/health` | Verifica se a API está no ar. Na imagem publicada, traz também `versao` (o commit) |
 
 ### Pacientes
 
@@ -360,6 +383,13 @@ flowchart LR
         H[Login no GHCR] --> I[Build + push<br/>com cache do Buildx]
     end
     CD --> REG[(ghcr.io)]
+    CD --> DEP
+    subgraph DEP[Job: Deploy no Render]
+        direction TB
+        J[Migrations no Neon] --> K[Deploy hook<br/>imagem sha-commit]
+        K --> L[Espera /health<br/>com a versão nova]
+    end
+    DEP --> RENDER[(Render)]
 ```
 
 ### CI: job `ci`
@@ -400,8 +430,67 @@ Para rodar a imagem publicada no lugar do build local, troque `build:` por `imag
 
 1. Crie uma branch a partir da `main` (`feat/...`, `fix/...`, `docs/...`)
 2. Abra um pull request: o CI valida automaticamente
-3. Com o CI verde, faça o merge: o CD publica a nova imagem
+3. Com o CI verde, faça o merge: o CD publica a nova imagem e faz o deploy no Render
+
+## Deploy (Render + Neon)
+
+A API roda de graça no **Render** (plano free) com o banco no **Neon** (Postgres free).
+
+```mermaid
+flowchart LR
+    GH[GitHub Actions] -->|migrate deploy| NEON[(Neon<br/>PostgreSQL)]
+    GH -->|deploy hook| RENDER[Render<br/>web service]
+    GHCR[(ghcr.io)] -->|imagem sha-commit| RENDER
+    RENDER -->|DATABASE_URL com pooler| NEON
+```
+
+### Job `deploy`
+
+Roda depois do `publish`, só em push na `main`, e só quando a variável `RENDER_URL` existe no repositório (antes disso ele é pulado, sem falhar).
+
+| Etapa | O que faz |
+|---|---|
+| Migrations no Neon | `prisma migrate deploy` com a conexão direta. Roda no Actions porque a imagem de produção não tem o Prisma CLI |
+| Deploy hook | Pede ao Render para rodar a imagem `sha-<commit>` deste commit, não a `latest` |
+| Verificação | Consulta `/health` até ele responder com `versao` igual ao commit. Se isso não acontecer em ~10 min, o job falha |
+
+O job usa o environment `production` do GitHub e um grupo de `concurrency`, então dois deploys nunca rodam ao mesmo tempo.
+
+### Configuração (uma vez só)
+
+1. **Imagem pública no GHCR**: *GitHub → Packages → agendamento-medico → Package settings → Change visibility → Public*. Assim o Render baixa a imagem sem credenciais.
+2. **Banco no Neon** ([neon.tech](https://neon.tech)): crie um projeto na região **AWS US East (N. Virginia)**. Em *Connect*, copie duas strings:
+   - **com pooling** (host com `-pooler`): usada pela API
+   - **sem pooling** (conexão direta): usada pelas migrations
+3. **API no Render** ([render.com](https://render.com)): *New → Blueprint*, escolha este repositório. O `render.yaml` cria o serviço `agendamento-medico-api`. Preencha:
+   - `DATABASE_URL`: a string **com pooling** do Neon
+   - `CORS_ORIGIN`: a URL do frontend publicado
+4. **Deploy hook**: no serviço do Render, *Settings → Deploy Hook*, copie a URL.
+5. **Secrets e variável no GitHub** (*Settings → Secrets and variables → Actions*):
+
+| Tipo | Nome | Valor |
+|---|---|---|
+| Secret | `NEON_DATABASE_URL_DIRECT` | String do Neon **sem pooling** |
+| Secret | `RENDER_DEPLOY_HOOK_URL` | URL do deploy hook do Render |
+| Variable | `RENDER_URL` | URL pública do serviço, ex.: `https://agendamento-medico-api.onrender.com` |
+
+Depois de criar os secrets, rode de novo o último workflow da `main` (*Actions → Re-run all jobs*). Ele aplica as migrations no Neon e faz o primeiro deploy.
+
+### Rollback
+
+Cada commit tem sua imagem `sha-<commit>`. Para voltar a uma versão anterior, chame o deploy hook com a imagem desejada:
+
+```bash
+curl -X POST "$RENDER_DEPLOY_HOOK_URL&imgURL=ghcr.io%2Flfguimara%2Fagendamento-medico%3Asha-1df3a70"
+```
+
+As migrations não são desfeitas no rollback. Por isso, mudanças no banco precisam ser compatíveis com a versão anterior da API.
+
+### Limitações do plano gratuito
+
+- O Render "adormece" o serviço depois de ~15 min sem requisições. A primeira requisição seguinte demora de 30 a 60 s.
+- O Neon também suspende o banco quando ocioso, então a primeira consulta pode demorar um pouco mais.
 
 ## Limitações conhecidas
 
-- A verificação de conflito de horário e a criação da consulta não acontecem numa transação. Em requisições simultâneas para o mesmo horário, duas consultas podem passar pela verificação. Uma evolução seria usar transação com isolamento `Serializable` ou uma exclusion constraint no PostgreSQL.
+- A duração da consulta (30 min) está em dois lugares: na constante `DURACAO_CONSULTA_MINUTOS` e na exclusion constraint do banco. Mudar uma exige mudar a outra, com uma nova migration.

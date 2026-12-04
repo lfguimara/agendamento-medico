@@ -8,6 +8,17 @@ describe('GET /health', () => {
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ status: 'ok' });
   });
+
+  it('informa a versão quando APP_VERSION está definida', async () => {
+    process.env.APP_VERSION = 'abc123';
+    try {
+      const res = await request(app).get('/health');
+
+      expect(res.body).toEqual({ status: 'ok', versao: 'abc123' });
+    } finally {
+      delete process.env.APP_VERSION;
+    }
+  });
 });
 
 describe('CORS', () => {

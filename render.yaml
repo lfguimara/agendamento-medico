@@ -1,0 +1,21 @@
+# Blueprint do Render: descreve o serviço da API como código.
+# No painel: New > Blueprint > escolha este repositório.
+# A imagem vem do GHCR, publicada pelo job "publish" do GitHub Actions.
+# Os deploys seguintes são disparados pelo job "deploy" (deploy hook), com a tag do commit.
+services:
+  - type: web
+    name: agendamento-medico-api
+    runtime: image
+    plan: free
+    # Mesma região do banco no Neon (AWS us-east-1) para reduzir a latência
+    region: virginia
+    image:
+      url: ghcr.io/lfguimara/agendamento-medico:latest
+    healthCheckPath: /health
+    envVars:
+      # Conexão do Neon com pooler (o host tem "-pooler"). Preenchida no painel.
+      - key: DATABASE_URL
+        sync: false
+      # URL do frontend publicado, ex.: https://agendamento-medico-front.vercel.app
+      - key: CORS_ORIGIN
+        sync: false
