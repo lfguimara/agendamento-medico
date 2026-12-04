@@ -112,5 +112,71 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            APP_VERSION=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy no Render
+    needs: publish
+    # Só roda depois que o Render estiver configurado (variável RENDER_URL criada no repositório)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.RENDER_URL != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: production
+      url: ${{ vars.RENDER_URL }}
+    # Nunca dois deploys ao mesmo tempo; um novo espera o anterior terminar
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    steps:
+      - name: Baixar código
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Instalar dependências
+        run: npm ci
+
+      # A imagem de produção não tem o Prisma CLI, então as migrations rodam aqui,
+      # antes da versão nova subir. Usa a conexão direta do Neon (sem pooler).
+      - name: Aplicar migrations no Neon
+        run: npx prisma migrate deploy
+        env:
+          DATABASE_URL: ${{ secrets.NEON_DATABASE_URL_DIRECT }}
+
+      # Pede ao Render para rodar exatamente a imagem deste commit (tag sha-xxxxxxx)
+      - name: Disparar deploy no Render
+        env:
+          DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          # Mesma tag que o metadata-action gera: sha- + 7 primeiros caracteres do commit
+          IMAGEM="ghcr.io/${GITHUB_REPOSITORY}:sha-${GITHUB_SHA::7}"
+          IMAGEM_URI=$(jq -rn --arg v "$IMAGEM" '$v|@uri')
+          echo "Imagem: $IMAGEM"
+          curl -fsS -X POST "${DEPLOY_HOOK}&imgURL=${IMAGEM_URI}" > /dev/null
+
+      # Espera o /health responder com o commit novo. O plano gratuito pode estar
+      # "dormindo", então a primeira resposta demora.
+      - name: Verificar se a versão nova está no ar
+        env:
+          URL: ${{ vars.RENDER_URL }}
+          VERSAO: ${{ github.sha }}
+        run: |
+          for i in $(seq 1 40); do
+            ATUAL=$(curl -fsS --max-time 60 "$URL/health" | jq -r '.versao // empty' || true)
+            if [ "$ATUAL" = "$VERSAO" ]; then
+              echo "Versão $VERSAO no ar em $URL"
+              exit 0
+            fi
+            echo "Tentativa $i: versão no ar = '${ATUAL:-indisponível}', aguardando..."
+            sleep 15
+          done
+          echo "::error::A versão $VERSAO não ficou disponível em $URL"
+          exit 1

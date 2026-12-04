@@ -1,3 +1,4 @@
+import { Prisma } from '../../generated/prisma/client';
 import { StatusConsulta } from '../../generated/prisma/enums';
 import { AppError, ConflictError, NotFoundError } from '../../shared/errors/AppError';
 import { criarPrismaMock, type PrismaMock } from '../../tests/helpers/prismaMock';
@@ -5,6 +6,7 @@ import {
   ANTECEDENCIA_CANCELAMENTO_HORAS,
   ConsultaService,
   DURACAO_CONSULTA_MINUTOS,
+  ehConflitoDeHorario,
 } from './consulta.service';
 
 const MINUTO_MS = 60 * 1000;
@@ -96,15 +98,79 @@ describe('ConsultaService', () => {
   });
 
   describe('agendar', () => {
+    // 01/11/2026 12:00 UTC = domingo, 09:00 em São Paulo
     const dataHora = daquiA(2 * HORA_MS);
     const dados = { pacienteId: PACIENTE_ID, medicoId: MEDICO_ID, dataHora };
+    const DOMINGO = 0;
 
     function prepararCenarioValido() {
       mock.paciente.findUnique.mockResolvedValue(paciente);
       mock.medico.findUnique.mockResolvedValue(medico);
+      mock.horarioAtendimento.findMany.mockResolvedValue([{ diaSemana: DOMINGO, inicio: '08:00', fim: '12:00' }]);
+      mock.bloqueioAgenda.findFirst.mockResolvedValue(null);
       mock.consulta.findFirst.mockResolvedValue(null);
       mock.consulta.create.mockResolvedValue(criarConsulta({ dataHora }));
     }
+
+    // Regra 8
+    describe('expediente do médico', () => {
+      it('busca as faixas do dia da semana local da consulta', async () => {
+        prepararCenarioValido();
+
+        await service.agendar(dados);
+
+        expect(mock.horarioAtendimento.findMany).toHaveBeenCalledWith({
+          where: { medicoId: MEDICO_ID, diaSemana: DOMINGO },
+        });
+      });
+
+      it.each([
+        ['antes do início da faixa', '09:30', '12:00'],
+        ['terminando depois do fim da faixa', '08:00', '09:20'],
+      ])('rejeita consulta %s (400)', async (_caso, inicio, fim) => {
+        prepararCenarioValido();
+        mock.horarioAtendimento.findMany.mockResolvedValue([{ diaSemana: DOMINGO, inicio, fim }]);
+
+        await expect(service.agendar(dados)).rejects.toMatchObject({
+          statusCode: 400,
+          message: 'Horário fora do expediente do médico',
+        });
+        expect(mock.consulta.create).not.toHaveBeenCalled();
+      });
+
+      it('rejeita quando o médico não atende nesse dia (400)', async () => {
+        prepararCenarioValido();
+        mock.horarioAtendimento.findMany.mockResolvedValue([]);
+
+        await expect(service.agendar(dados)).rejects.toMatchObject({ statusCode: 400 });
+      });
+
+      it('aceita consulta que termina exatamente no fim da faixa', async () => {
+        prepararCenarioValido();
+        mock.horarioAtendimento.findMany.mockResolvedValue([{ diaSemana: DOMINGO, inicio: '08:00', fim: '09:30' }]);
+
+        await expect(service.agendar(dados)).resolves.toBeDefined();
+      });
+    });
+
+    // Regra 9
+    it('rejeita consulta que cai num bloqueio da agenda (400)', async () => {
+      prepararCenarioValido();
+      mock.bloqueioAgenda.findFirst.mockResolvedValue({ id: 'b1' });
+
+      await expect(service.agendar(dados)).rejects.toMatchObject({
+        statusCode: 400,
+        message: 'Médico indisponível nesse horário',
+      });
+      expect(mock.bloqueioAgenda.findFirst).toHaveBeenCalledWith({
+        where: {
+          medicoId: MEDICO_ID,
+          inicio: { lt: new Date(dataHora.getTime() + DURACAO_CONSULTA_MINUTOS * MINUTO_MS) },
+          fim: { gt: dataHora },
+        },
+      });
+      expect(mock.consulta.create).not.toHaveBeenCalled();
+    });
 
     it('agenda a consulta quando tudo é válido', async () => {
       prepararCenarioValido();
@@ -187,6 +253,41 @@ describe('ConsultaService', () => {
         message: 'Médico já possui consulta agendada nesse horário',
       });
       expect(mock.consulta.create).not.toHaveBeenCalled();
+    });
+
+    // Regra 1 sob concorrência: a verificação passou, mas o banco recusou a gravação
+    describe('quando a exclusion constraint do banco recusa a gravação', () => {
+      const erroDoBanco = (originalCode: string) =>
+        new Prisma.PrismaClientKnownRequestError('erro do banco', {
+          code: 'P2039',
+          clientVersion: 'teste',
+          meta: { driverAdapterError: { cause: { originalCode } } },
+        });
+
+      it('converte a violação (23P01) em ConflictError (409)', async () => {
+        prepararCenarioValido();
+        mock.consulta.create.mockRejectedValue(erroDoBanco('23P01'));
+
+        await expect(service.agendar(dados)).rejects.toMatchObject({
+          statusCode: 409,
+          message: 'Médico já possui consulta agendada nesse horário',
+        });
+      });
+
+      it('repassa outros erros do banco sem alterar', async () => {
+        prepararCenarioValido();
+        const outroErro = erroDoBanco('23503');
+        mock.consulta.create.mockRejectedValue(outroErro);
+
+        await expect(service.agendar(dados)).rejects.toBe(outroErro);
+      });
+    });
+  });
+
+  describe('ehConflitoDeHorario', () => {
+    it('não reconhece erros que não vêm do Prisma', () => {
+      expect(ehConflitoDeHorario(new Error('23P01'))).toBe(false);
+      expect(ehConflitoDeHorario(null)).toBe(false);
     });
   });
 
