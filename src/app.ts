@@ -14,8 +14,10 @@ export const app = express();
 app.use(cors({ origin: origensPermitidas }));
 app.use(express.json());
 
+// APP_VERSION é o commit da imagem (definido no build do Docker pelo CD).
+// O deploy usa esse campo para confirmar que a versão nova já está no ar.
 app.get('/health', (_req, res) => {
-  res.json({ status: 'ok' });
+  res.json({ status: 'ok', versao: process.env.APP_VERSION || undefined });
 });
 
 app.use(routes);
